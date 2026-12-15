@@ -7,6 +7,7 @@ mod destination_list;
 mod dialog;
 mod direct_manipulation;
 mod frame_log;
+mod gpu_compat;
 mod direct_write;
 mod directx_atlas;
 mod directx_devices;

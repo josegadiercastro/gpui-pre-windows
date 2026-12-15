@@ -9,9 +9,8 @@ use windows::Win32::{
             D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
         },
         Direct3D11::{
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG,
-            D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS, D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS,
-            D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG, D3D11_SDK_VERSION,
+            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
         },
         Dxgi::{
             CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG,
@@ -56,6 +55,8 @@ pub(crate) struct DirectXDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    /// Feature-level capabilities used to choose compatible GPU resources and shaders.
+    pub(crate) gpu_capabilities: crate::gpu_compat::GpuCapabilities,
     /// Whether this is the hardware device or WARP.
     pub(crate) backend: RendererBackend,
     /// Set on the copy sent to windows during a planned (non-device-lost) backend switch.
@@ -79,8 +80,12 @@ impl DirectXDevices {
         if devices.backend == backend {
             let globals = DirectXGlobalElements::new(&devices.device)
                 .context("Prewarming global elements")?;
-            let pipelines = DirectXRenderPipelines::new(&devices.device)
-                .context("Prewarming render pipelines")?;
+            let pipelines = DirectXRenderPipelines::new(
+                &devices.device,
+                devices.gpu_capabilities.instance_buffer_format
+                    == crate::gpu_compat::InstanceBufferFormat::Structured,
+            )
+            .context("Prewarming render pipelines")?;
             *devices.prewarmed.lock() = Some(Prewarmed { globals, pipelines });
         }
         Ok(devices)
@@ -116,22 +121,44 @@ impl DirectXDevices {
         };
         match feature_level {
             D3D_FEATURE_LEVEL_11_1 => {
-                log::info!("Created {} device with Direct3D 11.1 feature level.", backend.label())
+                log::info!(
+                    "Created {} device with Direct3D 11.1 feature level.",
+                    backend.label()
+                )
             }
             D3D_FEATURE_LEVEL_11_0 => {
-                log::info!("Created {} device with Direct3D 11.0 feature level.", backend.label())
+                log::info!(
+                    "Created {} device with Direct3D 11.0 feature level.",
+                    backend.label()
+                )
             }
             D3D_FEATURE_LEVEL_10_1 => {
-                log::info!("Created {} device with Direct3D 10.1 feature level.", backend.label())
+                log::info!(
+                    "Created {} device with Direct3D 10.1 feature level.",
+                    backend.label()
+                )
             }
-            other => log::info!("Created {} device with feature level {:?}.", backend.label(), other),
+            other => log::info!(
+                "Created {} device with feature level {:?}.",
+                backend.label(),
+                other
+            ),
         }
+
+        let gpu_capabilities =
+            crate::gpu_compat::GpuCapabilities::from_feature_level(feature_level);
+        log::info!(
+            "D3D compatibility: structured_buffers={}, instance_buffer={:?}",
+            gpu_capabilities.supports_structured_buffers,
+            gpu_capabilities.instance_buffer_format
+        );
 
         Ok(Self {
             adapter,
             dxgi_factory,
             device,
             device_context,
+            gpu_capabilities,
             backend,
             graceful_switch: false,
             prewarmed: Arc::new(Mutex::new(None)),
@@ -323,7 +350,11 @@ fn get_warp_adapter(
             D3D_DRIVER_TYPE_WARP,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1]),
+            Some(&[
+                D3D_FEATURE_LEVEL_11_1,
+                D3D_FEATURE_LEVEL_11_0,
+                D3D_FEATURE_LEVEL_10_1,
+            ]),
             D3D11_SDK_VERSION,
             Some(&mut device),
             Some(&mut feature_level),
@@ -334,7 +365,12 @@ fn get_warp_adapter(
     let device = device.context("WARP device missing")?;
     let adapter: IDXGIAdapter1 = unsafe { device.cast::<IDXGIDevice>()?.GetAdapter()?.cast()? };
     log::info!("Using WARP software rasterizer (via D3D_DRIVER_TYPE_WARP)");
-    Ok((adapter, device, context.context("WARP context missing")?, feature_level))
+    Ok((
+        adapter,
+        device,
+        context.context("WARP context missing")?,
+        feature_level,
+    ))
 }
 
 #[inline]
@@ -369,26 +405,9 @@ fn get_device(
         )?;
     }
     let device = device.unwrap();
-    let mut data = D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS::default();
-    unsafe {
-        device
-            .CheckFeatureSupport(
-                D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS,
-                &mut data as *mut _ as _,
-                std::mem::size_of::<D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS>() as u32,
-            )
-            .context("Checking GPU device feature support")?;
-    }
-    if data
-        .ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x
-        .as_bool()
-    {
-        Ok(device)
-    } else {
-        Err(anyhow::anyhow!(
-            "Required feature StructuredBuffer is not supported by GPU/driver"
-        ))
-    }
+    // Typed R32_UINT SRVs replace StructuredBuffer, so the optional compute/structured-buffer
+    // capability is not required. Device creation above still enforces feature level 10_1.
+    Ok(device)
 }
 
 #[cfg(test)]

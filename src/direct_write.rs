@@ -141,6 +141,7 @@ impl GPUState {
             let source = shader_resources::RawShaderBytes::new(
                 shader_resources::ShaderModule::EmojiRasterization,
                 shader_resources::ShaderTarget::Vertex,
+                false,
             )?;
             let mut shader = None;
             unsafe { device.CreateVertexShader(source.as_bytes(), None, Some(&mut shader)) }?;
@@ -151,6 +152,7 @@ impl GPUState {
             let source = shader_resources::RawShaderBytes::new(
                 shader_resources::ShaderModule::EmojiRasterization,
                 shader_resources::ShaderTarget::Fragment,
+                false,
             )?;
             let mut shader = None;
             unsafe { device.CreatePixelShader(source.as_bytes(), None, Some(&mut shader)) }?;

@@ -74,6 +74,7 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    gpu_capabilities: crate::gpu_compat::GpuCapabilities,
     dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
@@ -139,6 +140,12 @@ impl DirectXRendererDevices {
         directx_devices: &DirectXDevices,
         disable_direct_composition: bool,
     ) -> Result<Self> {
+        log::debug!(
+            "DirectX compatibility profile: feature_level={:?}, structured_buffers={}, instance_buffer={:?}",
+            directx_devices.gpu_capabilities.feature_level(),
+            directx_devices.gpu_capabilities.supports_structured_buffers,
+            directx_devices.gpu_capabilities.instance_buffer_format
+        );
         let DirectXDevices {
             adapter,
             dxgi_factory,
@@ -158,6 +165,7 @@ impl DirectXRendererDevices {
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
+            gpu_capabilities: directx_devices.gpu_capabilities,
             dxgi_device,
             annotation,
         })
@@ -182,8 +190,12 @@ impl DirectXRenderer {
             .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
-            .context("Creating DirectX render pipelines")?;
+        let pipelines = DirectXRenderPipelines::new(
+            &devices.device,
+            devices.gpu_capabilities.instance_buffer_format
+                == crate::gpu_compat::InstanceBufferFormat::Structured,
+        )
+        .context("Creating DirectX render pipelines")?;
 
         let direct_composition = if disable_direct_composition {
             None
@@ -222,7 +234,9 @@ impl DirectXRenderer {
     /// (the atlas starts empty on the new device).
     /// Whether this renderer draws with `device` (the same COM object).
     pub(crate) fn uses_device(&self, device: &ID3D11Device) -> bool {
-        self.devices.as_ref().is_some_and(|d| d.device.as_raw() == device.as_raw())
+        self.devices
+            .as_ref()
+            .is_some_and(|d| d.device.as_raw() == device.as_raw())
     }
 
     pub(crate) fn begin_switch(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -242,8 +256,12 @@ impl DirectXRenderer {
             None => (
                 DirectXGlobalElements::new(&devices.device)
                     .context("Creating DirectXGlobalElements for switch")?,
-                DirectXRenderPipelines::new(&devices.device)
-                    .context("Creating DirectXRenderPipelines for switch")?,
+                DirectXRenderPipelines::new(
+                    &devices.device,
+                    devices.gpu_capabilities.instance_buffer_format
+                        == crate::gpu_compat::InstanceBufferFormat::Structured,
+                )
+                .context("Creating DirectXRenderPipelines for switch")?,
             ),
         };
 
@@ -289,7 +307,11 @@ impl DirectXRenderer {
         };
         // Make sure the frame is actually finished on the device before DWM is pointed at it,
         // otherwise a slow device (WARP) could expose a not-yet-rendered buffer for a frame.
-        wait_for_gpu(&devices.device, &devices.device_context, std::time::Duration::from_millis(250));
+        wait_for_gpu(
+            &devices.device,
+            &devices.device_context,
+            std::time::Duration::from_millis(250),
+        );
         if let Err(err) = composition.set_swap_chain(&resources.swap_chain) {
             log::error!("renderer switch: committing new swap chain failed (will retry): {err:#}");
             self.commit_pending = true;
@@ -403,8 +425,12 @@ impl DirectXRenderer {
         .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectXGlobalElements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
-            .context("Creating DirectXRenderPipelines")?;
+        let pipelines = DirectXRenderPipelines::new(
+            &devices.device,
+            devices.gpu_capabilities.instance_buffer_format
+                == crate::gpu_compat::InstanceBufferFormat::Structured,
+        )
+        .context("Creating DirectXRenderPipelines")?;
 
         let direct_composition = if disable_direct_composition {
             None
@@ -471,15 +497,23 @@ impl DirectXRenderer {
     }
 
     fn issue_latency_probe(&mut self) {
-        let Some(d) = self.devices.as_ref() else { return };
-        let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+        let Some(d) = self.devices.as_ref() else {
+            return;
+        };
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
         let mut query: Option<ID3D11Query> = None;
         if unsafe { d.device.CreateQuery(&desc, Some(&mut query)) }.is_err() {
             return;
         }
         if let Some(query) = query {
             unsafe { d.device_context.End(&query) };
-            self.latency_probe = Some(LatencyProbe { query, issued: std::time::Instant::now() });
+            self.latency_probe = Some(LatencyProbe {
+                query,
+                issued: std::time::Instant::now(),
+            });
         }
     }
 
@@ -1122,7 +1156,12 @@ impl DirectXResources {
     /// they take 20 bytes a pixel (74 MB for a 2560 x 1440 window, measured as that much private memory of the process), and most
     /// windows never draw a path. They used to be made with every window and at every resize; now the first path a window draws
     /// makes them, and a resize drops them (`create_resources` gives none) so that the next path makes them at the new size.
-    fn ensure_path_targets(&mut self, device: &ID3D11Device, width: u32, height: u32) -> Result<()> {
+    fn ensure_path_targets(
+        &mut self,
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
         if self.path_intermediate_texture.is_some()
             && self.path_intermediate_srv.is_some()
             && self.path_intermediate_msaa_texture.is_some()
@@ -1142,9 +1181,10 @@ impl DirectXResources {
 }
 
 impl DirectXRenderPipelines {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    pub fn new(device: &ID3D11Device, structured_buffers: bool) -> Result<Self> {
         let shadow_pipeline = PipelineState::new(
             device,
+            structured_buffers,
             "shadow_pipeline",
             ShaderModule::Shadow,
             4,
@@ -1152,6 +1192,7 @@ impl DirectXRenderPipelines {
         )?;
         let quad_pipeline = PipelineState::new(
             device,
+            structured_buffers,
             "quad_pipeline",
             ShaderModule::Quad,
             64,
@@ -1159,6 +1200,7 @@ impl DirectXRenderPipelines {
         )?;
         let path_rasterization_pipeline = PipelineState::new(
             device,
+            structured_buffers,
             "path_rasterization_pipeline",
             ShaderModule::PathRasterization,
             32,
@@ -1166,6 +1208,7 @@ impl DirectXRenderPipelines {
         )?;
         let path_sprite_pipeline = PipelineState::new(
             device,
+            structured_buffers,
             "path_sprite_pipeline",
             ShaderModule::PathSprite,
             4,
@@ -1173,6 +1216,7 @@ impl DirectXRenderPipelines {
         )?;
         let underline_pipeline = PipelineState::new(
             device,
+            structured_buffers,
             "underline_pipeline",
             ShaderModule::Underline,
             4,
@@ -1180,6 +1224,7 @@ impl DirectXRenderPipelines {
         )?;
         let mono_sprites = PipelineState::new(
             device,
+            structured_buffers,
             "monochrome_sprite_pipeline",
             ShaderModule::MonochromeSprite,
             512,
@@ -1187,6 +1232,7 @@ impl DirectXRenderPipelines {
         )?;
         let subpixel_sprites = PipelineState::new(
             device,
+            structured_buffers,
             "subpixel_sprite_pipeline",
             ShaderModule::SubpixelSprite,
             512,
@@ -1194,6 +1240,7 @@ impl DirectXRenderPipelines {
         )?;
         let poly_sprites = PipelineState::new(
             device,
+            structured_buffers,
             "polychrome_sprite_pipeline",
             ShaderModule::PolychromeSprite,
             16,
@@ -1223,7 +1270,9 @@ impl DirectComposition {
         } {
             Ok(device) => device,
             Err(err) => {
-                log::warn!("Device-independent DirectComposition unavailable ({err}); binding to the D3D device");
+                log::warn!(
+                    "Device-independent DirectComposition unavailable ({err}); binding to the D3D device"
+                );
                 get_comp_device(dxgi_device)?
             }
         };
@@ -1304,6 +1353,7 @@ struct PipelineState<T> {
     fragment: ID3D11PixelShader,
     buffer: ID3D11Buffer,
     buffer_size: usize,
+    structured_buffers: bool,
     view: Option<ID3D11ShaderResourceView>,
     blend_state: ID3D11BlendState,
     _marker: std::marker::PhantomData<T>,
@@ -1312,21 +1362,29 @@ struct PipelineState<T> {
 impl<T> PipelineState<T> {
     fn new(
         device: &ID3D11Device,
+        structured_buffers: bool,
         label: &'static str,
         shader_module: ShaderModule,
         buffer_size: usize,
         blend_state: ID3D11BlendState,
     ) -> Result<Self> {
         let vertex = {
-            let raw_shader = RawShaderBytes::new(shader_module, ShaderTarget::Vertex)?;
+            let raw_shader =
+                RawShaderBytes::new(shader_module, ShaderTarget::Vertex, structured_buffers)?;
             create_vertex_shader(device, raw_shader.as_bytes())?
         };
         let fragment = {
-            let raw_shader = RawShaderBytes::new(shader_module, ShaderTarget::Fragment)?;
+            let raw_shader =
+                RawShaderBytes::new(shader_module, ShaderTarget::Fragment, structured_buffers)?;
             create_fragment_shader(device, raw_shader.as_bytes())?
         };
-        let buffer = create_buffer(device, std::mem::size_of::<T>(), buffer_size)?;
-        let view = create_buffer_view(device, &buffer)?;
+        let buffer = create_buffer(
+            device,
+            std::mem::size_of::<T>(),
+            buffer_size,
+            structured_buffers,
+        )?;
+        let view = create_buffer_view(device, &buffer, structured_buffers)?;
 
         Ok(PipelineState {
             label,
@@ -1334,6 +1392,7 @@ impl<T> PipelineState<T> {
             fragment,
             buffer,
             buffer_size,
+            structured_buffers,
             view,
             blend_state,
             _marker: std::marker::PhantomData,
@@ -1364,8 +1423,13 @@ impl<T> PipelineState<T> {
                 self.buffer_size,
                 new_buffer_size
             );
-            let buffer = create_buffer(device, std::mem::size_of::<T>(), new_buffer_size)?;
-            let view = create_buffer_view(device, &buffer)?;
+            let buffer = create_buffer(
+                device,
+                std::mem::size_of::<T>(),
+                new_buffer_size,
+                self.structured_buffers,
+            )?;
+            let view = create_buffer_view(device, &buffer, self.structured_buffers)?;
             self.buffer = buffer;
             self.view = view;
             self.buffer_size = new_buffer_size;
@@ -1901,27 +1965,70 @@ fn create_buffer(
     device: &ID3D11Device,
     element_size: usize,
     buffer_size: usize,
+    structured_buffers: bool,
 ) -> Result<ID3D11Buffer> {
+    let byte_width = element_size
+        .checked_mul(buffer_size)
+        .and_then(|size| u32::try_from(size).ok())
+        .context("typed instance buffer byte size overflows u32")?;
+    anyhow::ensure!(
+        byte_width != 0 && byte_width % 4 == 0,
+        "typed instance buffer needs a nonzero multiple of 4 bytes, got {byte_width}"
+    );
     let desc = D3D11_BUFFER_DESC {
-        ByteWidth: (element_size * buffer_size) as u32,
+        ByteWidth: byte_width,
         Usage: D3D11_USAGE_DYNAMIC,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-        MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
-        StructureByteStride: element_size as u32,
+        MiscFlags: if structured_buffers {
+            D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32
+        } else {
+            0
+        },
+        StructureByteStride: if structured_buffers {
+            element_size as u32
+        } else {
+            0
+        },
     };
     let mut buffer = None;
     unsafe { device.CreateBuffer(&desc, None, Some(&mut buffer)) }?;
-    Ok(buffer.unwrap())
+    buffer.context("CreateBuffer returned no buffer")
 }
 
 #[inline]
 fn create_buffer_view(
     device: &ID3D11Device,
     buffer: &ID3D11Buffer,
+    structured_buffers: bool,
 ) -> Result<Option<ID3D11ShaderResourceView>> {
+    if structured_buffers {
+        let mut view = None;
+        unsafe { device.CreateShaderResourceView(buffer, None, Some(&mut view)) }?;
+        return Ok(view);
+    }
+
+    let mut buffer_desc = D3D11_BUFFER_DESC::default();
+    unsafe { buffer.GetDesc(&mut buffer_desc) };
+    anyhow::ensure!(
+        buffer_desc.ByteWidth != 0 && buffer_desc.ByteWidth % 4 == 0,
+        "typed instance buffer byte width {} is not a nonzero multiple of 4",
+        buffer_desc.ByteWidth
+    );
+    let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_UINT,
+        ViewDimension: D3D_SRV_DIMENSION_BUFFER,
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D11_BUFFER_SRV {
+                Anonymous1: D3D11_BUFFER_SRV_0 { FirstElement: 0 },
+                Anonymous2: D3D11_BUFFER_SRV_1 {
+                    NumElements: buffer_desc.ByteWidth / 4,
+                },
+            },
+        },
+    };
     let mut view = None;
-    unsafe { device.CreateShaderResourceView(buffer, None, Some(&mut view)) }?;
+    unsafe { device.CreateShaderResourceView(buffer, Some(&desc), Some(&mut view)) }?;
     Ok(view)
 }
 
@@ -2055,14 +2162,18 @@ pub(crate) mod shader_resources {
     }
 
     impl<'t> RawShaderBytes<'t> {
-        pub(crate) fn new(module: ShaderModule, target: ShaderTarget) -> Result<Self> {
+        pub(crate) fn new(
+            module: ShaderModule,
+            target: ShaderTarget,
+            structured_buffers: bool,
+        ) -> Result<Self> {
             #[cfg(not(debug_assertions))]
             {
-                Ok(Self::from_bytes(module, target))
+                Ok(Self::from_bytes(module, target, structured_buffers))
             }
             #[cfg(debug_assertions)]
             {
-                let blob = build_shader_blob(module, target)?;
+                let blob = build_shader_blob(module, target, structured_buffers)?;
                 let inner = unsafe {
                     std::slice::from_raw_parts(
                         blob.GetBufferPointer() as *const u8,
@@ -2078,51 +2189,98 @@ pub(crate) mod shader_resources {
         }
 
         #[cfg(not(debug_assertions))]
-        fn from_bytes(module: ShaderModule, target: ShaderTarget) -> Self {
-            let bytes = match module {
-                ShaderModule::Quad => match target {
-                    ShaderTarget::Vertex => QUAD_VERTEX_BYTES,
-                    ShaderTarget::Fragment => QUAD_FRAGMENT_BYTES,
-                },
-                ShaderModule::Shadow => match target {
-                    ShaderTarget::Vertex => SHADOW_VERTEX_BYTES,
-                    ShaderTarget::Fragment => SHADOW_FRAGMENT_BYTES,
-                },
-                ShaderModule::Underline => match target {
-                    ShaderTarget::Vertex => UNDERLINE_VERTEX_BYTES,
-                    ShaderTarget::Fragment => UNDERLINE_FRAGMENT_BYTES,
-                },
-                ShaderModule::PathRasterization => match target {
-                    ShaderTarget::Vertex => PATH_RASTERIZATION_VERTEX_BYTES,
-                    ShaderTarget::Fragment => PATH_RASTERIZATION_FRAGMENT_BYTES,
-                },
-                ShaderModule::PathSprite => match target {
-                    ShaderTarget::Vertex => PATH_SPRITE_VERTEX_BYTES,
-                    ShaderTarget::Fragment => PATH_SPRITE_FRAGMENT_BYTES,
-                },
-                ShaderModule::MonochromeSprite => match target {
-                    ShaderTarget::Vertex => MONOCHROME_SPRITE_VERTEX_BYTES,
-                    ShaderTarget::Fragment => MONOCHROME_SPRITE_FRAGMENT_BYTES,
-                },
-                ShaderModule::SubpixelSprite => match target {
-                    ShaderTarget::Vertex => SUBPIXEL_SPRITE_VERTEX_BYTES,
-                    ShaderTarget::Fragment => SUBPIXEL_SPRITE_FRAGMENT_BYTES,
-                },
-                ShaderModule::PolychromeSprite => match target {
-                    ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
-                    ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
-                },
-                ShaderModule::EmojiRasterization => match target {
-                    ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
-                    ShaderTarget::Fragment => EMOJI_RASTERIZATION_FRAGMENT_BYTES,
-                },
+
+        fn from_bytes(
+            module: ShaderModule,
+            target: ShaderTarget,
+            structured_buffers: bool,
+        ) -> Self {
+            let bytes = if structured_buffers && module != ShaderModule::EmojiRasterization {
+                match module {
+                    ShaderModule::Quad => match target {
+                        ShaderTarget::Vertex => STRUCTURED_QUAD_VERTEX_BYTES,
+                        ShaderTarget::Fragment => STRUCTURED_QUAD_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::Shadow => match target {
+                        ShaderTarget::Vertex => STRUCTURED_SHADOW_VERTEX_BYTES,
+                        ShaderTarget::Fragment => STRUCTURED_SHADOW_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::Underline => match target {
+                        ShaderTarget::Vertex => STRUCTURED_UNDERLINE_VERTEX_BYTES,
+                        ShaderTarget::Fragment => STRUCTURED_UNDERLINE_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::PathRasterization => match target {
+                        ShaderTarget::Vertex => STRUCTURED_PATH_RASTERIZATION_VERTEX_BYTES,
+                        ShaderTarget::Fragment => STRUCTURED_PATH_RASTERIZATION_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::PathSprite => match target {
+                        ShaderTarget::Vertex => STRUCTURED_PATH_SPRITE_VERTEX_BYTES,
+                        ShaderTarget::Fragment => STRUCTURED_PATH_SPRITE_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::MonochromeSprite => match target {
+                        ShaderTarget::Vertex => STRUCTURED_MONOCHROME_SPRITE_VERTEX_BYTES,
+                        ShaderTarget::Fragment => STRUCTURED_MONOCHROME_SPRITE_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::SubpixelSprite => match target {
+                        ShaderTarget::Vertex => STRUCTURED_SUBPIXEL_SPRITE_VERTEX_BYTES,
+                        ShaderTarget::Fragment => STRUCTURED_SUBPIXEL_SPRITE_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::PolychromeSprite => match target {
+                        ShaderTarget::Vertex => STRUCTURED_POLYCHROME_SPRITE_VERTEX_BYTES,
+                        ShaderTarget::Fragment => STRUCTURED_POLYCHROME_SPRITE_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::EmojiRasterization => unreachable!(),
+                }
+            } else {
+                match module {
+                    ShaderModule::Quad => match target {
+                        ShaderTarget::Vertex => QUAD_VERTEX_BYTES,
+                        ShaderTarget::Fragment => QUAD_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::Shadow => match target {
+                        ShaderTarget::Vertex => SHADOW_VERTEX_BYTES,
+                        ShaderTarget::Fragment => SHADOW_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::Underline => match target {
+                        ShaderTarget::Vertex => UNDERLINE_VERTEX_BYTES,
+                        ShaderTarget::Fragment => UNDERLINE_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::PathRasterization => match target {
+                        ShaderTarget::Vertex => PATH_RASTERIZATION_VERTEX_BYTES,
+                        ShaderTarget::Fragment => PATH_RASTERIZATION_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::PathSprite => match target {
+                        ShaderTarget::Vertex => PATH_SPRITE_VERTEX_BYTES,
+                        ShaderTarget::Fragment => PATH_SPRITE_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::MonochromeSprite => match target {
+                        ShaderTarget::Vertex => MONOCHROME_SPRITE_VERTEX_BYTES,
+                        ShaderTarget::Fragment => MONOCHROME_SPRITE_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::SubpixelSprite => match target {
+                        ShaderTarget::Vertex => SUBPIXEL_SPRITE_VERTEX_BYTES,
+                        ShaderTarget::Fragment => SUBPIXEL_SPRITE_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::PolychromeSprite => match target {
+                        ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
+                        ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
+                    },
+                    ShaderModule::EmojiRasterization => match target {
+                        ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
+                        ShaderTarget::Fragment => EMOJI_RASTERIZATION_FRAGMENT_BYTES,
+                    },
+                }
             };
             Self { inner: bytes }
         }
     }
 
     #[cfg(debug_assertions)]
-    pub(super) fn build_shader_blob(entry: ShaderModule, target: ShaderTarget) -> Result<ID3DBlob> {
+    pub(super) fn build_shader_blob(
+        entry: ShaderModule,
+        target: ShaderTarget,
+        structured_buffers: bool,
+    ) -> Result<ID3DBlob> {
         unsafe {
             use windows::Win32::Graphics::{
                 Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
@@ -2130,6 +2288,8 @@ pub(crate) mod shader_resources {
 
             let shader_name = if matches!(entry, ShaderModule::EmojiRasterization) {
                 "color_text_raster.hlsl"
+            } else if structured_buffers {
+                "shaders_structured.hlsl"
             } else {
                 "shaders.hlsl"
             };
@@ -2142,9 +2302,11 @@ pub(crate) mod shader_resources {
                     ShaderTarget::Fragment => "fragment",
                 }
             );
-            let target = match target {
-                ShaderTarget::Vertex => "vs_4_1\0",
-                ShaderTarget::Fragment => "ps_4_1\0",
+            let target = match (target, structured_buffers) {
+                (ShaderTarget::Vertex, true) => "vs_5_0\0",
+                (ShaderTarget::Fragment, true) => "ps_5_0\0",
+                (ShaderTarget::Vertex, false) => "vs_4_1\0",
+                (ShaderTarget::Fragment, false) => "ps_4_1\0",
             };
 
             let mut compile_blob = None;

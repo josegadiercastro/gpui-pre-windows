@@ -23,6 +23,7 @@ mod shader_compilation {
     pub fn compile_shaders() {
         let shader_path =
             PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/shaders.hlsl");
+        println!("cargo:rerun-if-changed=src/legacy_buffers.hlsl");
         let out_dir = std::env::var("OUT_DIR").unwrap();
 
         println!("cargo:rerun-if-changed={}", shader_path.display());
@@ -53,6 +54,20 @@ mod shader_compilation {
                 &out_dir,
                 &fxc_path,
                 shader_path.to_str().unwrap(),
+                &rust_binding_path,
+            );
+        }
+
+        // Compile the pristine StructuredBuffer variant for Feature Level 11.x.
+        let structured_shader_path = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("src/shaders_structured.hlsl");
+        println!("cargo:rerun-if-changed={}", structured_shader_path.display());
+        for module in modules {
+            compile_structured_shader_for_module(
+                module,
+                &out_dir,
+                &fxc_path,
+                structured_shader_path.to_str().unwrap(),
                 &rust_binding_path,
             );
         }
@@ -140,6 +155,37 @@ mod shader_compilation {
         panic!("Failed to find fxc.exe");
     }
 
+    fn compile_structured_shader_for_module(
+        module: &str,
+        out_dir: &str,
+        fxc_path: &str,
+        shader_path: &str,
+        rust_binding_path: &str,
+    ) {
+        let output_file = format!("{}/structured_{}_vs.h", out_dir, module);
+        let const_name = format!("STRUCTURED_{}_VERTEX_BYTES", module.to_uppercase());
+        compile_shader_impl(
+            fxc_path,
+            &format!("{module}_vertex"),
+            &output_file,
+            &const_name,
+            shader_path,
+            "vs_5_0",
+        );
+        generate_rust_binding(&const_name, &output_file, rust_binding_path);
+
+        let output_file = format!("{}/structured_{}_ps.h", out_dir, module);
+        let const_name = format!("STRUCTURED_{}_FRAGMENT_BYTES", module.to_uppercase());
+        compile_shader_impl(
+            fxc_path,
+            &format!("{module}_fragment"),
+            &output_file,
+            &const_name,
+            shader_path,
+            "ps_5_0",
+        );
+        generate_rust_binding(&const_name, &output_file, rust_binding_path);
+    }
     fn compile_shader_for_module(
         module: &str,
         out_dir: &str,
